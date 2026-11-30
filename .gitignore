@@ -9,3 +9,4 @@ view/blade/*.php
 *.swo
 *~
 *.log
+.phpunit.cache/
