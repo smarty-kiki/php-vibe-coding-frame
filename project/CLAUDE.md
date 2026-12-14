@@ -42,7 +42,7 @@ project/
 ## 关键脚本说明
 
 ### tool/start_development_server.sh
-Docker 容器启动开发环境，挂载整个项目到 `/var/www/php-vibe-coding-frame`，映射 nginx 和 supervisor 配置，设置 `ENV=development`。容器启动后自动执行 `after_env_start.sh`。
+Docker 容器启动开发环境，挂载整个项目到 `/var/www/php-vibe-coding-frame`，映射 nginx 和 supervisor 配置，设置 `ENV=development`。容器启动后自动执行 `after_env_start.sh`。端口映射可用 `HTTP_PORT`（80）、`MYSQL_PORT`（3306）、`CHROME_DO_ACTION_PORT`（12345）、`CHROME_CALL_YOUR_CLAUDE_CODE_PORT`（12346）覆盖，传 0 表示不映射该端口；`HTTP_PORT` 同时以同名环境变量传入容器。
 
 ### tool/start_test_server.sh / start_test_server.bat
 Docker 启动**本机测试 harness 容器**（镜像 `harness_engineering_php_env_for_test`）：在开发环境基础上内置 Playwright、Chromium、Xvfb/noVNC 与前端覆盖率工具，额外发布 8080 端口供宿主观测实时画面 / 产物 / 覆盖率 / trace。容器内仍是开发配置（`ENV=development`，挂 development 的启动钩子），80、3306 与开发容器使用相同映射，两个容器不能同时启动。
