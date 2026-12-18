@@ -10,6 +10,7 @@ define('UTIL_DIR', ROOT_DIR.'/util');
 define('QUEUE_JOB_DIR', ROOT_DIR.'/command/queue/queue_job');
 
 include FRAME_DIR.'/base_function.php';
+include FRAME_DIR.'/crypt.php';
 include FRAME_DIR.'/orm_entity.php';
 include FRAME_DIR.'/otherwise.php';
 include FRAME_DIR.'/database_mysql.php';

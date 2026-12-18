@@ -18,11 +18,25 @@ HTTP 请求工具：`http`（cURL 封装，支持 retry/timeout/callback；调�
 
 其他：`instance`（单例工厂）、`value`、`dd`（var_dump + die）、`trace`、`json`、`not_empty`/`not_null`/`all_empty`/`all_null`/`all_not_empty`/`all_not_null`/`has_empty`/`has_null`、`is_url`、`unparse_url`、`url_transfer`、`option_define`/`has_option`（位运算选项）、`closure_id`
 
+### crypt.php — 字段级加密与盲索引
+
+AES-256-GCM 字段加密与盲索引工具，配合 `entity::$encrypted` 与 `orm_entity.php` 使用：
+
+- `crypt_encrypt($plaintext, $aad)` → `enc:<key_id>:<base64(iv || tag || ciphertext)>`（每次随机 12 字节 IV；`$aad` 传 `表名.字段名` 绑定列）
+- `crypt_decrypt($stored, $aad)`：按密文里的 key id 取密钥，校验格式与 GCM tag，失败抛 `CRYPT_DECRYPT_FAILED`
+- `crypt_ciphertext_length($plaintext_bytes, $key_id = null)`：迁移时估算密文列长度（默认当前 key id）
+- `crypt_blind_index_token($value, $scope, $key_id = null)`：用当前（或指定）key id 生成 HMAC-SHA256 hex token；`$scope` 传 `表名.字段名`（同一明文不同列 token 不同）；HMAC 密钥由同一 key id 的加密密钥经 HKDF-SHA256（info=`blind_index`）派生
+- `crypt_blind_index_tokens($value, $scope)`：遍历 `keys` 中所有 key id 生成候选 token 数组（查询用，轮换期新旧数据都能查到）
+- `crypt_last4($value)`：取 UTF-8 末尾 4 个字符（不足 4 个返回原串），作为末四位派生列的值
+- 密钥读 `config/{env}/crypt.php`：`current_key_id` + `keys`（key id → 32 字节密钥的 base64）；轮换时新增 key id 并切 `current_key_id`、旧 key 保留在 `keys` 里，跑 `crypt:backfill` 重写历史数据后再删旧 key。根 `config/crypt.php` 留空密钥，生产未配置真实密钥时直接抛 `CRYPT_KEY_MISSING`
+
 ### orm_entity.php — ORM 实体与 DAO
 
 **entity 抽象类**：
 - 内置字段：`id`、`version`、`create_time`、`update_time`、`delete_time`
 - `structs`（数据库原始值）与 `attributes`（当前值）分离，通过 `just_updated()` 判断脏数据
+- `encrypted`：加密字段声明。列表写法 `['id_card', 'phone']` 只加密；映射写法 `['identity_number' => ['blind_index' => 'identity_number_bidx', 'last4' => true]]` 额外声明盲索引列 / 末四位派生列（字符串即列名，`true` 分别派生 `{field}_blind_index` / `{field}_last4`）；`encrypted_field_specs()` / `encrypted_fields()` / `encrypted_derived_columns()` 解析声明；`refresh_encrypted_fields()` 标记下次提交按当前密钥重写密文与派生列（`just_encrypted_dirty()` 查询标记）
+- 内存里 `attributes` / `structs` 始终是明文；派生列（盲索引 / 末四位）由框架维护，不在实体属性里暴露
 - 实现 `JsonSerializable`、`Serializable`
 - `__get`：访问器优先级为 `get_{property}()` 方法 → 关系缓存 → 懒加载关系 → `attributes`；访问不存在的属性抛 `ENTITY_DEFAULT_ERROR`（防拼错字段名后静默拿到 null）
 - `__set`：关系属性走 `relationship_ref->update()` 维护外键；已声明的业务字段写入 `attributes`；给不存在的字段赋值抛 `ENTITY_DEFAULT_ERROR`（防拼错字段名后静默丢弃）；`null_entity` 吸收所有赋值，保持空对象模式
@@ -41,8 +55,11 @@ HTTP 请求工具：`http`（cURL 封装，支持 retry/timeout/callback；调�
 - 例外：`find_all_paginated_by_current_page_and_column` / `find_all_paginated_by_current_page_and_condition` 返回的是 `['list' => 实体数组, 'pagination' => [...] ]` 关联数组，不是实体数组本身，也不是 list() 可解构的索引数组
 - 软删除过滤：`find_by_column` / `find_all_by_column` 在 `$columns` 中自动补 `delete_time is null`；两个分页方法的 count 侧（`count_by_condition` → `with_deleted_where_sql_and()`，在条件前注入）与 list 侧（`find_all_by_condition` + `with_deleted_and_sql()`，在条件后注入）口径一致，注入前先用括号固定调用方条件的边界，含 `or` 的条件不会绕过过滤；`with_deleted` 为真时两侧都不过滤
 - 软删除条件注入入口：`with_deleted_and_sql()`（接在已有 where 之后）/ `with_deleted_where_sql()`（无其他 where 时）/ `with_deleted_where_sql_and()`（后面还要接条件时），DAO 子类拼自定义 SQL 统一用这三个方法，禁止手写 `delete_time is null`
-- SQL dump：`dump_insert_sql`、`dump_update_sql`、`dump_delete_sql`（供 UnitOfWork 使用）
-- 行转实体时自动剥离系统字段到对象属性，剩余字段存入 `structs`
+- SQL dump：`dump_insert_sql`、`dump_update_sql`、`dump_delete_sql`（供 UnitOfWork 使用）；insert 会加密 `$encrypted` 字段并自动填盲索引 / 末四位派生列，update 只加密并重算有变更的加密字段对应的派生列，`refresh_encrypted_fields()` 会把全部加密字段与派生列纳入本次更新
+- 行转实体时自动剥离系统字段到对象属性，并剥离盲索引 / 末四位派生列；剩余字段存入 `structs`；加密字段在 `row_to_entity` 里解密后再同时写入 `attributes` 与 `structs`，所以脏检测、JSON 输出、关系加载看到的都是明文
+- 加密字段查询守卫：`find_by_column` / `find_all_by_column` / `find_all_paginated_by_current_page_and_column` 对加密字段的非 `null` 条件抛 `CRYPT_QUERY_UNSUPPORTED`（`null` 条件放行）；`find_by_condition` / 原生 SQL 不拦截，由 DAO 作者自行保证
+- 派生列查询：`find_by_blind_index($field, $value)` / `find_all_by_blind_index()` 按盲索引列查（值会生成所有 key id 的候选 token 做 `in` 查询；`null` 返回 null_entity / `[]`）；`find_by_last4($field, $last4)` / `find_all_by_last4()` 按末四位列查；`$field` 传加密字段名，字段未声明加密 / 盲索引 / 末四位分别抛 `CRYPT_FIELD_NOT_ENCRYPTED` / `CRYPT_BLIND_INDEX_MISSING` / `CRYPT_LAST4_MISSING`
+- `find_all_by_id_greater_than($last_id, $limit = 200)`：按 id 升序取下一批，供回填 / 批处理命令使用（软删除过滤遵循 `with_deleted`）
 
 **本地缓存**：`local_cache_get`/`local_cache_set`/`local_cache_delete`/`local_cache_flush_all`，按 `{entity_type}_{id}` 键缓存
 
@@ -54,7 +71,7 @@ HTTP 请求工具：`http`（cURL 封装，支持 retry/timeout/callback；调�
 - 执行闭包期间追踪所有本地缓存中的实体变更
 - 根据实体状态（`just_new`/`just_updated`/`just_deleted`/`just_restored`/`just_force_deleted`）生成相应 SQL
 - 多 SQL 时自动包装事务
-- 写库走 `entity` midware（`unit_of_work_db_config_key()`，默认与 dao 的 `db_config_key` 对齐；key 不匹配的实体不在本单元提交）
+- 写库走 `entity` midware（`unit_of_work_db_config_key()`，默认与 dao 的 `db_config_key` 对齐；key 不匹配的实体直接抛 `UNITOFWORK_DB_CONFIG_MISMATCH`，不会静默跳过）
 - 乐观锁：update 使用 `version = :old_version` 条件，受影响行数 !== 1 则抛异常
 - 支持 `if_unit_of_work_executed` 和 `if_unit_of_work_disturbed` 回调
 - **不支持嵌套**：同一进程内再次进入 `unit_of_work()` 直接抛 `UNITOFWORK_NESTED`（避免内层清空外层已收集的实体、让外层提交落空）；深度计数在 `finally` 中恢复，普通异常与 `Error` 都不会污染后续调用

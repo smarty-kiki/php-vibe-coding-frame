@@ -75,6 +75,32 @@ public static function create($name): demo
 
 调用 `parent::init()` 自动生成 id、设置 version=0、create_time/update_time 为当前时间。
 
+### 加密存储字段
+
+实体声明 `public $encrypted` 后，框架在 SQL 写入时自动 AES-256-GCM 加密、`row_to_entity` 时自动解密（实现在 `frame/crypt.php`）。**内存里始终是明文**，访问器、`jsonSerialize()`、业务代码都不用改。
+
+```php
+// 只加密
+public $encrypted = ['id_card', 'bank_account'];
+
+// 声明式维护盲索引（等值查询）与末四位派生列（后台自动派生，可选）
+public $encrypted = [
+    'identity_number' => [
+        'blind_index' => 'identity_number_bidx', // 数据库里的 HMAC 列名；写 true 默认 {field}_blind_index
+        'last4' => true,                          // 数据库里的末四位列名；写 true 默认 {field}_last4
+    ],
+    'id_card' => ['blind_index' => 'id_card_bidx', 'last4' => 'id_card_last4'],
+];
+```
+
+- `null` 不加密（继续存 `NULL`，派生列也存 `NULL`），空字符串也会加密
+- 盲索引 / 末四位派生列由框架在 insert / update 时自动写入，读取时从实体属性里剥离，不要手写维护，也不要在 `$structs` 里当业务字段用
+- 盲索引查询：`dao('user')->find_by_blind_index('identity_number', $value)` / `find_all_by_blind_index()`；末四位查询：`find_by_last4('identity_number', '1234')` / `find_all_by_last4()`；`$field` 传加密字段名
+- 迁移要为 `blind_index` / `last4` 声明的列建好物理列：盲索引列用 `varchar(64)`（HMAC-SHA256 hex），末四位列用 `varchar(4)`，都要建索引；加密字段列按**密文长度**定义（`text` / `mediumtext`），估算用 `crypt_ciphertext_length()`
+- 加密字段不能做等值 / `IN` / `LIKE` 查询（随机密文）：`find_by_column()` / `find_all_by_column()` / 按列分页会抛 `CRYPT_QUERY_UNSUPPORTED`，`is null` 可用；等值查询改用盲索引，自定义 `find_by_condition()` / 原生 SQL 不会被自动拦截，必须自己避开加密字段
+- 密钥在 `config/{env}/crypt.php`（`current_key_id` + `keys`）；轮换时新增 key id 并把 `current_key_id` 指向新值，旧 key 保留（解密按密文 key id 取，盲索引查询遍历所有 key id 生成候选 token，轮换期新旧数据都能查到）；历史数据用 `php public/cli.php crypt:backfill --entity=实体名` 重写密文与派生列后再删除旧密钥
+- 直接 `db_*` 读写、导入脚本不经过加解密；已有明文数据的加密回填要在应用层一次性完成
+
 ### 软删除与硬删除
 
 ```php

@@ -22,10 +22,15 @@ abstract class entity implements JsonSerializable, Serializable
     private $just_deleted;
     private $just_restored;
     private $just_force_deleted;
+    private $encrypted_dirty;
 
     // structs = 数据库中原始值，attributes = 内存值，不一致表示有未提交变更
     public $structs = [];
     public $attributes = [];
+
+    // 加密字段声明（AES-256-GCM）：字段名列表，或 field => ['blind_index' => 列名|true, 'last4' => 列名|true]；
+    // 内存里 attributes / structs 始终是明文，加解密与派生列维护在 DAO 的 SQL 边界做
+    public $encrypted = [];
 
     // 定义 null_entity 访问属性时的默认返回值，子类静态声明，如 ['status' => 1]
     public static $null_entity_mock_attributes = [];
@@ -47,6 +52,7 @@ abstract class entity implements JsonSerializable, Serializable
         $static->just_deleted = false;
         $static->just_restored = false;
         $static->just_force_deleted = false;
+        $static->encrypted_dirty = false;
 
         local_cache_set($static);
 
@@ -65,7 +71,97 @@ abstract class entity implements JsonSerializable, Serializable
 
     final public function just_updated()
     {
-        return $this->attributes != $this->structs;
+        return $this->attributes != $this->structs || (bool) $this->encrypted_dirty;
+    }
+
+    // 解析加密字段声明，兼容列表写法与带选项的映射写法：
+    // 返回 [field => ['field' => ..., 'blind_index_column' => ?string, 'last4_column' => ?string]]
+    final public function encrypted_field_specs(): array
+    {
+        if (! is_array($this->encrypted)) {
+            return [];
+        }
+
+        $specs = [];
+
+        foreach ($this->encrypted as $key => $value) {
+
+            if (is_int($key)) {
+                if (! is_string($value) || $value === '') {
+                    continue;
+                }
+                $field = $value;
+                $options = [];
+            } else {
+                $field = (string) $key;
+                if ($field === '') {
+                    continue;
+                }
+                if (is_array($value)) {
+                    $options = $value;
+                } elseif (is_string($value)) {
+                    $options = ['blind_index' => $value];
+                } else {
+                    $options = [];
+                }
+            }
+
+            $blind_index_column = null;
+            if (array_key_exists('blind_index', $options) && $options['blind_index'] !== false && ! is_null($options['blind_index'])) {
+                $blind_index_column = is_string($options['blind_index']) && $options['blind_index'] !== ''
+                    ? $options['blind_index']
+                    : $field.'_blind_index';
+            }
+
+            $last4_column = null;
+            if (array_key_exists('last4', $options) && $options['last4'] !== false && ! is_null($options['last4'])) {
+                $last4_column = is_string($options['last4']) && $options['last4'] !== ''
+                    ? $options['last4']
+                    : $field.'_last4';
+            }
+
+            $specs[$field] = [
+                'field' => $field,
+                'blind_index_column' => $blind_index_column,
+                'last4_column' => $last4_column,
+            ];
+        }
+
+        return $specs;
+    }
+
+    final public function encrypted_fields(): array
+    {
+        return array_keys($this->encrypted_field_specs());
+    }
+
+    final public function encrypted_derived_columns(): array
+    {
+        $columns = [];
+
+        foreach ($this->encrypted_field_specs() as $spec) {
+            if (! empty($spec['blind_index_column'])) {
+                $columns[] = $spec['blind_index_column'];
+            }
+            if (! empty($spec['last4_column'])) {
+                $columns[] = $spec['last4_column'];
+            }
+        }
+
+        return array_values(array_unique($columns));
+    }
+
+    // 标记：下次工作单元提交时按当前密钥重写全部加密字段密文并重算派生列（供密钥轮换 / 回填命令使用）
+    final public function refresh_encrypted_fields(): void
+    {
+        if (! empty($this->encrypted_field_specs())) {
+            $this->encrypted_dirty = true;
+        }
+    }
+
+    final public function just_encrypted_dirty(): bool
+    {
+        return (bool) $this->encrypted_dirty;
     }
 
     final public function is_deleted()
@@ -670,6 +766,8 @@ abstract class dao
 
     public function find_by_column(array $columns)
     {
+        $this->assert_columns_queryable($columns);
+
         if (! $this->with_deleted) {
             $columns['delete_time'] = null;
         } else {
@@ -757,6 +855,8 @@ abstract class dao
 
     public function find_all_by_column(array $columns)
     {
+        $this->assert_columns_queryable($columns);
+
         if ($columns) {
 
             if (! $this->with_deleted) {
@@ -771,6 +871,103 @@ abstract class dao
         } else {
             return $this->find_all();
         }
+    }
+
+    // 按盲索引查询（$field 为 $encrypted 里声明的加密字段名）：查询会遍历所有 key id 生成候选 token
+    public function find_by_blind_index($field, $value)
+    {
+        $spec = $this->encrypted_field_spec_for($field);
+        $blind_index_column = $this->blind_index_column_for($field, $spec);
+
+        if (is_null($value)) {
+            return null_entity::create($this->class_name);
+        }
+
+        return $this->find_by_column([$blind_index_column => $this->blind_index_tokens_for($field, $value)]);
+    }
+
+    public function find_all_by_blind_index($field, $value)
+    {
+        $spec = $this->encrypted_field_spec_for($field);
+        $blind_index_column = $this->blind_index_column_for($field, $spec);
+
+        if (is_null($value)) {
+            return [];
+        }
+
+        return $this->find_all_by_column([$blind_index_column => $this->blind_index_tokens_for($field, $value)]);
+    }
+
+    // 按末四位派生列查询（$field 为加密字段名，$last4 传末尾 1~4 位后缀原文）
+    public function find_by_last4($field, $last4)
+    {
+        $spec = $this->encrypted_field_spec_for($field);
+        $last4_column = $this->last4_column_for($field, $spec);
+
+        if (is_null($last4)) {
+            return null_entity::create($this->class_name);
+        }
+
+        otherwise_error_code('CRYPT_QUERY_VALUE_INVALID', is_scalar($last4));
+
+        return $this->find_by_column([$last4_column => (string) $last4]);
+    }
+
+    public function find_all_by_last4($field, $last4)
+    {
+        $spec = $this->encrypted_field_spec_for($field);
+        $last4_column = $this->last4_column_for($field, $spec);
+
+        if (is_null($last4)) {
+            return [];
+        }
+
+        otherwise_error_code('CRYPT_QUERY_VALUE_INVALID', is_scalar($last4));
+
+        return $this->find_all_by_column([$last4_column => (string) $last4]);
+    }
+
+    // 按 id 升序分批取下一批，供回填 / 批处理命令使用（是否包含软删除由 with_deleted 决定）
+    public function find_all_by_id_greater_than($last_id, $limit = 200)
+    {
+        $last_id = (int) $last_id;
+        $limit = max(1, (int) $limit);
+        $with_deleted_sql = $this->with_deleted_and_sql();
+
+        return $this->find_all_by_sql(
+            'select * from `'.$this->table_name.'` where id > :last_id'.$with_deleted_sql.' order by id asc limit '.$limit,
+            [':last_id' => $last_id]
+        );
+    }
+
+    private function encrypted_field_spec_for($field): array
+    {
+        $specs = (new $this->class_name())->encrypted_field_specs();
+
+        otherwise_error_code('CRYPT_FIELD_NOT_ENCRYPTED', isset($specs[$field]), ['{field}' => (string) $field]);
+
+        return $specs[$field];
+    }
+
+    private function blind_index_column_for($field, array $spec): string
+    {
+        otherwise_error_code('CRYPT_BLIND_INDEX_MISSING', ! empty($spec['blind_index_column']), ['{field}' => (string) $field]);
+
+        return $spec['blind_index_column'];
+    }
+
+    private function blind_index_tokens_for($field, $value): array
+    {
+        otherwise_error_code('CRYPT_QUERY_VALUE_INVALID', is_scalar($value));
+
+        return crypt_blind_index_tokens($value, $this->table_name.'.'.$field);
+    }
+
+    private function last4_column_for($field, array $spec): string
+    {
+        otherwise_error_code('CRYPT_LAST4_MISSING', ! empty($spec['last4_column']), ['{field}' => (string) $field]);
+
+        return $spec['last4_column'];
     }
 
     protected function find_all_by_condition($condition, array $binds = [])
@@ -835,6 +1032,8 @@ abstract class dao
                 'pages' => 0,
             ],
         ];
+
+        $this->assert_columns_queryable($columns);
 
         list($condition, $binds) = db_simple_where_sql($columns);
         // 括号固定条件边界：count 侧在条件前注入 delete_time is null，不加括号时 or 条件会绕过软删除过滤
@@ -920,6 +1119,60 @@ abstract class dao
         return $rows;
     }
 
+    // 加密字段是随机密文，不能拿明文做等值 / IN / LIKE；null 条件（is null）放行
+    private function assert_columns_queryable(array $columns): void
+    {
+        if (empty($columns)) {
+            return;
+        }
+
+        $specs = (new $this->class_name())->encrypted_field_specs();
+
+        if (empty($specs)) {
+            return;
+        }
+
+        foreach ($columns as $column => $value) {
+
+            $column_name = explode(' ', (string) $column)[0];
+
+            if (! isset($specs[$column_name]) || is_null($value)) {
+                continue;
+            }
+
+            otherwise_error_code('CRYPT_QUERY_UNSUPPORTED', false, ['{field}' => $column_name]);
+        }
+    }
+
+    // 加密字段在生成 SQL 前转成密文；内存里的 attributes 仍是明文
+    private function encode_column_value($entity, string $column, $value, ?array $specs = null)
+    {
+        $specs = $specs ?? $entity->encrypted_field_specs();
+
+        if (is_null($value) || ! isset($specs[$column])) {
+            return $value;
+        }
+
+        return crypt_encrypt($value, $this->table_name.'.'.$column);
+    }
+
+    // 盲索引 / 末四位派生列的值；明文为 null 时派生列也存 null
+    private function derived_column_values(array $spec, $value): array
+    {
+        $derived = [];
+        $scope = $this->table_name.'.'.$spec['field'];
+
+        if (! empty($spec['blind_index_column'])) {
+            $derived[$spec['blind_index_column']] = is_null($value) ? null : crypt_blind_index_token($value, $scope);
+        }
+
+        if (! empty($spec['last4_column'])) {
+            $derived[$spec['last4_column']] = is_null($value) ? null : crypt_last4($value);
+        }
+
+        return $derived;
+    }
+
     // 将数据库行转换为实体：id/version/create_time/update_time/delete_time 提升为对象属性，其余字段存入 structs(=attributes)
     private function row_to_entity($rows)
     {
@@ -937,7 +1190,26 @@ abstract class dao
         unset($rows['update_time']);
         unset($rows['delete_time']);
 
+        $specs = $entity->encrypted_field_specs();
+
+        // 盲索引 / 末四位派生列由框架自动维护，不作为实体字段暴露给业务
+        foreach ($entity->encrypted_derived_columns() as $derived_column) {
+            unset($rows[$derived_column]);
+        }
+
         $entity->attributes = $entity->structs = $rows;
+
+        // 加密字段：从库里取出的密文在这里解回明文，attributes / structs 都保持明文，
+        // 后续的脏检测、JSON 输出与业务代码都只看明文
+        foreach ($specs as $field => $spec) {
+
+            if (! array_key_exists($field, $entity->attributes) || is_null($entity->attributes[$field])) {
+                continue;
+            }
+
+            $entity->attributes[$field] = $entity->structs[$field] =
+                crypt_decrypt($entity->attributes[$field], $this->table_name.'.'.$field);
+        }
 
         return $entity;
     }
@@ -951,6 +1223,7 @@ abstract class dao
     final public function dump_insert_sql($entity)
     {
         $columns = $values = $binds = [];
+        $specs = $entity->encrypted_field_specs();
 
         $insert = $entity->attributes + [
             'id' => $entity->id,
@@ -958,6 +1231,23 @@ abstract class dao
             'create_time' => $entity->create_time,
             'update_time' => $entity->update_time,
         ];
+
+        foreach ($specs as $field => $spec) {
+
+            if (! array_key_exists($field, $entity->attributes)) {
+                continue;
+            }
+
+            $plaintext = $entity->attributes[$field];
+
+            if (array_key_exists($field, $insert)) {
+                $insert[$field] = $this->encode_column_value($entity, $field, $plaintext, $specs);
+            }
+
+            foreach ($this->derived_column_values($spec, $plaintext) as $column => $value) {
+                $insert[$column] = $value;
+            }
+        }
 
         foreach ($insert as $column => $value) {
             $columns[] = $column;
@@ -978,7 +1268,42 @@ abstract class dao
         $binds[':id'] = $entity->id;
         $binds[':old_version'] = $entity->version;
 
-        foreach ($this->get_dirty($entity) as $column => $value) {
+        $specs = $entity->encrypted_field_specs();
+        $sets = $this->get_dirty($entity);
+
+        // 密钥轮换 / 回填：把全部加密字段也纳入本次更新，按当前密钥重写密文与派生列
+        if ($entity->just_encrypted_dirty()) {
+            foreach ($specs as $field => $spec) {
+                if (array_key_exists($field, $entity->attributes)) {
+                    $sets[$field] = $entity->attributes[$field];
+                }
+            }
+        }
+
+        foreach ($sets as $column => $value) {
+            if (isset($specs[$column])) {
+                $value = $this->encode_column_value($entity, $column, $value, $specs);
+            }
+            $update[] = "`$column` = :$column";
+            $binds[":$column"] = $value;
+        }
+
+        // 加密字段有变更时同步维护盲索引 / 末四位派生列
+        $derived_columns = [];
+
+        foreach ($sets as $column => $value) {
+            if (! isset($specs[$column])) {
+                continue;
+            }
+            foreach ($this->derived_column_values($specs[$column], $entity->attributes[$column] ?? $value) as $derived_column => $derived_value) {
+                $derived_columns[$derived_column] = $derived_value;
+            }
+        }
+
+        foreach ($derived_columns as $column => $value) {
+            if (array_key_exists($column, $sets)) {
+                continue;
+            }
             $update[] = "`$column` = :$column";
             $binds[":$column"] = $value;
         }

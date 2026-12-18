@@ -25,6 +25,7 @@
 | `queue.php` | 队列映射与消费参数 | 四段，各队列实现只读自己那段：`tubes`（beanstalk：tube_key => 真实 tube 名，业务侧统一写 tube_key，各环境用同名的整份配置换真实 tube 而业务代码不改，未映射的 key 直接报错；测试/生产已默认用带项目名的真实 tube）、`topics`（kafka：topic_key => 真实 topic 名，口径同 tubes）、`dead_letter_suffix`（kafka：死信 topic ＝ 真实 topic + 该后缀，失败重试超限的消息落这里）、`consumer`（kafka：消费组前缀、`auto_offset_reset`、`max_poll_interval_ms`、`session_timeout_ms`、每轮消费等待秒数）；常驻的 queue worker 在启动时读取映射，改完要重启 worker 生效 |
 | `kafka.php` | Kafka 队列连接 | 与 `beanstalk.php` 同构的 midwares → resources 模式，配置 `brokers`、连接/元数据超时、投递的 `flush_timeout`（须大于 `message_timeout`，否则会把「可能仍会送达」的消息误报成投递失败）与 `message_timeout`；队列子系统固定取 `queue` midware（框架内写死 `QUEUE_KAFKA_MIDWARE_KEY`）。**运行环境需装 php-rdkafka 扩展**，只有项目切到 `frame/queue_kafka.php` 时才会被读取 |
 | `blade.php` | Blade 模板引擎 | 配置 `compiled_path`（编译后模板存放目录，指向 `ROOT_DIR.'/view/blade/'`） |
+| `crypt.php` | 字段加密与盲索引密钥 | `current_key_id`（当前写入使用的 key id）+ `keys`（key id → 32 字节密钥的 base64，可带 `base64:` 前缀）；盲索引 HMAC 密钥由同一 key id 的加密密钥经 HKDF 派生。根文件留空密钥作 fail-closed 占位：生产必须在 `config/production/crypt.php` 配独立密钥（不入库），未配置时使用加密能力直接抛 `CRYPT_KEY_MISSING`。轮换时新增 key id 并切 `current_key_id`、保留旧 key，回填完成后再删 |
 | `log.php` | 日志 | 配置三类日志路径：`exception_path`、`notice_path`、`module_path`，以及日志的 `service` 字段（服务名，新建项目时随 naming_project.sh 替换）；日志输出为 JSON Lines、自动带 trace 上下文，格式见 `frame/CLAUDE.md` 的 log.php 条目 |
 | `error_code.php` | 错误码 | 定义 `错误码 => 文案` 的键值对，文案中可用 `{param}` 占位符，由 `otherwise_error_code()` 配合使用 |
 
@@ -36,12 +37,14 @@
 config/
 ├── development/        # ENV=development 时生效
 │   ├── mysql.php       # 完整配置：开发容器内的 MySQL（本机 socket 端点）
+│   ├── crypt.php       # 完整配置：开发环境字段加密 / 盲索引密钥（仅本地开发）
 │   └── blade.php       # 完整配置：关闭模板编译缓存（`compiled_cache => false`）
 ├── test/               # ENV=test 时生效（独立测试服务器）
 │   ├── mysql.php       # 完整配置：库与账号（php-vibe-coding-frame，随项目名替换）+ 本机 socket 端点
 │   ├── clickhouse.php  # 完整配置：库名与 MySQL 同口径（php-vibe-coding-frame，随项目名替换）
 │   ├── queue.php       # 完整配置：真实 tube / topic 加项目名前缀（php-vibe-coding-frame-default）
 │   ├── log.php         # 完整配置：日志落 /var/log/php-vibe-coding-frame/，与开发环境分开
+│   ├── crypt.php       # 完整配置：测试环境字段加密 / 盲索引密钥（与开发环境不同密钥）
 │   └── blade.php       # 完整配置：开启模板编译缓存（贴近生产）
 ├── production/         # ENV=production 时生效
 │   ├── mysql.php       # 完整配置：读写分离 + TCP 端点；库与账号带项目名，随项目名替换
@@ -49,6 +52,7 @@ config/
 │   ├── queue.php       # 完整配置：真实 tube / topic 加项目名前缀（php-vibe-coding-frame-default）
 │   ├── log.php         # 完整配置：日志落 /var/log/php-vibe-coding-frame/
 │   └── blade.php       # 完整配置：开启模板编译缓存（`compiled_cache => true`）
+│   （生产 crypt.php 含真实密钥不入库，部署时放入 config/production/crypt.php；缺失时加密能力抛 CRYPT_KEY_MISSING）
 └── .gitkeep            # 空目录占位
 ```
 

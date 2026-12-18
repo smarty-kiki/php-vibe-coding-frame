@@ -19,6 +19,7 @@
 command/
 ├── CLAUDE.md
 ├── entity.php              # entity:restep-last-id — 刷新 ID 生成器缓存
+├── crypt.php               # crypt:backfill — 按当前密钥重写加密字段并回填盲索引 / 末四位派生列
 ├── migration/
 │   ├── migrate.php              # MySQL 迁移命令
 │   ├── migrate_clickhouse.php   # ClickHouse 迁移命令
@@ -126,6 +127,11 @@ command/
 
 - `entity:restep-last-id` —— 扫描所有非 `migrations` 表，获取每张表的最大 `id`，通过 `cache_increment` 重置 ID 生成器的缓存键（格式为 `{表名}_last_id`）。输出表格展示变更前后的值。读写与 ORM 同源：表走 `entity` midware、游标走 `idgenter` midware。
 - **`entity:restep-last-id` 的触发时机**：任何绕过框架写过库之后（数据导入、外部系统写入、运维改库、修过 `version = 0` 的存量行）都必须执行，否则 ID 生成器落后于库内最大值，后续框架 INSERT 会主键冲突。
+
+## 加密字段回填 (`crypt.php`)
+
+- `crypt:backfill --entity=实体名[,实体名] [--batch=200]` —— 用当前密钥重写实体所有行的加密字段密文，并重算盲索引 / 末四位派生列（含软删除行，按 id 升序分批、每批一个 `unit_of_work`，通过实体 `refresh_encrypted_fields()` 走框架提交）。用于：密钥轮换后把历史数据迁到新 key id；给已有表新增盲索引 / 末四位派生列后回填历史行
+- 执行前先跑迁移把盲索引列 `varchar(64)`、末四位列 `varchar(4)` 建好并加索引；回填完成后才可从 `keys` 删除旧密钥
 
 ## 新增命令
 

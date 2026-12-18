@@ -56,6 +56,7 @@ util/             # 工具类（外部能力封装：支付、短信、OSS 等�
 ```
 bootstrap.php
   ├── frame/base_function.php     # 数组/字符串/HTTP/配置/日期工具函数
+  ├── frame/crypt.php             # 字段级加密（AES-256-GCM）+ 盲索引 / 末四位派生值
   ├── frame/orm_entity.php        # Entity 基类 + DAO 基类 + 关系系统 + 本地缓存
   ├── frame/otherwise.php         # 断言与异常
   ├── frame/database_mysql.php    # PDO MySQL（读写分离、事务）
@@ -165,6 +166,12 @@ $entity->just_restored()  // 当前请求内恢复了软删除（提交时生成
 $entity->is_null()        // 是 null_entity
 $entity->is_not_null()    // 不是 null_entity
 ```
+
+**加密存储字段**（按需声明 `$encrypted`，实现见 `domain/CLAUDE.md`）：
+- 列表写法 `public $encrypted = ['id_card', 'bank_account'];`：仅加密（AES-256-GCM，内存里仍是明文）
+- 映射写法 `public $encrypted = ['identity_number' => ['blind_index' => 'identity_number_bidx', 'last4' => true]];`：额外自动维护盲索引列（HMAC-SHA256，供等值查询）与末四位派生列
+- 加密列不能直接做等值 / `IN` / `LIKE` 条件（抛 `CRYPT_QUERY_UNSUPPORTED`）；用 `dao('x')->find_by_blind_index('identity_number', $value)` / `find_all_by_blind_index()`、`find_by_last4('identity_number', '1234')` / `find_all_by_last4()` 查询
+- 密钥在 `config/{env}/crypt.php`；密钥轮换 / 新增派生列后用 `php public/cli.php crypt:backfill --entity=实体名` 回填历史数据
 
 **关系定义**（懒加载，首次通过 `__get` 访问时查询）：
 ```php
@@ -654,6 +661,8 @@ if_get('/admin/*', function ($id) {
 | 分页查询 | `dao('entity_name')->find_all_paginated_by_current_page_and_column($page, $size, $column)` — 返回关联数组 `['list' => [...], 'pagination' => ['page_size', 'current_page', 'count', 'pages']]`，用 `$res['list']` 取实体数组，**不要用 `list()` 解构**；结果自动排除已软删除记录（count 与 list 两侧口径一致，与 dao 默认过滤口径相同） |
 | 计数 | `dao('entity_name')->count()` |
 | 含软删除记录 | `dao('entity_name', true)->find_all()` — 第二个参数 `true` 表示 with_deleted；两种模式的 dao 实例互相隔离，交错调用不会改变已取得实例的过滤行为 |
+| 按盲索引查单条 / 多条 | `dao('entity_name')->find_by_blind_index('字段名', $明文)` / `find_all_by_blind_index('字段名', $明文)` — 字段需在 entity `$encrypted` 声明 `blind_index`；查询会自动覆盖所有 key id 的候选 token |
+| 按末四位查单条 / 多条 | `dao('entity_name')->find_by_last4('字段名', '1234')` / `find_all_by_last4('字段名', '1234')` — 字段需在 entity `$encrypted` 声明 `last4` |
 | 查不存在的记录 | 用 `$entity->is_null()` 判断，不要用 `=== null` |
 | DAO 自定义复杂查询 | 在 DAO 类中新增 `public` 方法，返回单个实体用 `find_by_xxx`，返回实体数组用 `find_all_by_xxx` |
 
@@ -669,6 +678,19 @@ if_get('/admin/*', function ($id) {
 | 批量操作事务 | `unit_of_work(function () { /* 多实体操作 */ });` |
 
 控制器闭包已自动包裹在 unit_of_work 中，不需要手动调用。
+
+### 加密字段（字段级加密 / 盲索引）
+
+| 我要做 | 调用 |
+|--------|------|
+| 声明加密字段 | entity 里 `public $encrypted = ['id_card', 'phone'];`（仅加密）或 `['identity_number' => ['blind_index' => 'identity_number_bidx', 'last4' => true]]`（加密 + 盲索引列 + 末四位派生列） |
+| 按盲索引查 | `dao('user')->find_by_blind_index('identity_number', $value)` / `find_all_by_blind_index(...)` |
+| 按末四位查 | `dao('user')->find_by_last4('identity_number', '1234')` / `find_all_by_last4(...)` |
+| 直接加密 / 解密 | `crypt_encrypt($plaintext, '表名.字段名')` / `crypt_decrypt($stored, '表名.字段名')` — 框架在 SQL 边界自动调用，业务代码一般不用手调 |
+| 估算密文列长度 | `crypt_ciphertext_length($plaintext_bytes)` — 迁移里加密列按密文长度定义（`text` / `mediumtext`） |
+| 密钥轮换 / 回填历史数据 | 在 `config/{env}/crypt.php` 新增 key id 并切 `current_key_id`（旧 key 保留），跑 `php public/cli.php crypt:backfill --entity=实体名` 重写密文与派生列后再删旧 key |
+
+要点：盲索引列用 `varchar(64)`（HMAC-SHA256 hex）、末四位列用 `varchar(4)`，都要建索引；派生列框架自动写入、读取时自动剥离，不要手写维护；加密字段直接作为 `find_by_column` 条件会抛 `CRYPT_QUERY_UNSUPPORTED`（`is null` 条件允许）。
 
 ### ClickHouse（分析库）
 

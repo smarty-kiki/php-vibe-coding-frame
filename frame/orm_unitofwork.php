@@ -4,6 +4,7 @@ const IDGENTER_CACHE_MIDWARE_KEY = 'idgenter';
 const IDGENTER_CACHE_KEY_SUFFIX = '_last_id';
 const UNITOFWORK_DEFAULT_ERROR_CODE = 'UNITOFWORK_DEFAULT_ERROR';
 const UNITOFWORK_NESTED_ERROR_CODE = 'UNITOFWORK_NESTED';
+const UNITOFWORK_DB_CONFIG_MISMATCH_ERROR_CODE = 'UNITOFWORK_DB_CONFIG_MISMATCH';
 
 // 用于跨库场景指定目标数据库；默认 entity，与 dao 的 db_config_key 对齐
 function unit_of_work_db_config_key(?string $config_key = null)
@@ -99,9 +100,13 @@ function unit_of_work(Closure $action)
 
             $dao = $entity->get_dao();
 
-            if ($dao->get_db_config_key() !== $db_config_key) {
-                continue;
-            }
+            // 一个工作单元只提交目标库的实体：混入其他库的实体直接报错，避免变更被静默丢弃
+            otherwise(
+                $dao->get_db_config_key() === $db_config_key,
+                '实体 '.get_class($entity).' 所属库 ['.$dao->get_db_config_key().'] 与当前工作单元目标库 ['.$db_config_key.'] 不一致',
+                'exception',
+                UNITOFWORK_DB_CONFIG_MISMATCH_ERROR_CODE
+            );
 
             if ($entity->just_force_deleted()) {
                 if (!$entity->just_new()) {

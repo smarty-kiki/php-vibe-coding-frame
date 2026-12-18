@@ -1,6 +1,17 @@
 <?php
 
-// 工作单元的行为：嵌套防护、异常后的深度恢复、提交/异常钩子、乐观锁冲突。
+// 工作单元的行为：嵌套防护、跨库实体报错、异常后的深度恢复、提交/异常钩子、乐观锁冲突。
+//
+// 测试专用的跨库实体：dao 指向 default 库，与工作单元默认目标库 entity 不一致
+class cross_db_demo extends demo
+{
+}
+
+class cross_db_demo_dao extends demo_dao
+{
+    protected $db_config_key = 'default';
+}
+
 final class UnitOfWorkBehaviourTest extends DemoTestCase
 {
     public function test_nested_unit_of_work_throws_without_touching_outer(): void
@@ -31,6 +42,33 @@ final class UnitOfWorkBehaviourTest extends DemoTestCase
 
         $this->assertTrue($stored->is_not_null(), '内层报错不能影响外层提交');
         $this->assertSame(1, (int) $stored->version);
+    }
+
+    public function test_cross_db_entity_mismatch_throws_and_does_not_commit(): void
+    {
+        $demo_id = null;
+        $mismatch_error = null;
+
+        try {
+            unit_of_work(function () use (&$demo_id) {
+
+                $entity = demo::create($this->demo_name('cross-db-outer'));
+                $demo_id = $entity->id;
+
+                cross_db_demo::create($this->demo_name('cross-db-mismatch'));
+            });
+        } catch (\Exception $ex) {
+            $mismatch_error = $ex;
+        }
+
+        $this->demo_ids[] = $demo_id;
+
+        $this->assertNotNull($mismatch_error, '工作单元内混入其他库的实体应抛异常');
+        $this->assertStringContainsString('UNITOFWORK_DB_CONFIG_MISMATCH', $mismatch_error->getMessage());
+        $this->assertStringContainsString('cross_db_demo', $mismatch_error->getMessage());
+        $this->assertStringContainsString('default', $mismatch_error->getMessage());
+        $this->assertStringContainsString('entity', $mismatch_error->getMessage());
+        $this->assertTrue($this->fetch_demo($demo_id, true)->is_null(), '跨库报错时同单元内的其他实体也不应提交');
     }
 
     public function test_depth_recovers_after_exception(): void
