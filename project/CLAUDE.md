@@ -50,7 +50,7 @@ Docker 启动**本机测试 harness 容器**（镜像 `harness_engineering_php_e
 这与「测试环境」是两回事——后者是独立服务器（`config/test/` + `project/tool/test/after_push.sh`）；本脚本只用于在本机跑自动化测试。
 
 ### tool/naming_project.sh <新名称>
-将配置、脚本及各目录 CLAUDE.md 中所有 `php-vibe-coding-frame` 占位符替换为新项目名，同时重命名配置文件。创建新项目后首次使用前运行一次即可。
+将配置、脚本、根目录 README.md / SKILL.md 及各目录 CLAUDE.md 中所有 `php-vibe-coding-frame` 占位符替换为新项目名，同时重命名配置文件。创建新项目后首次使用前运行一次即可。
 
 ### tool/classmap.sh <目录>
 

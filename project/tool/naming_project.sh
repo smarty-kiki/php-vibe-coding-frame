@@ -62,6 +62,7 @@ sed_name $ROOT_DIR/config/production/clickhouse.php $1
 sed_name $ROOT_DIR/config/log.php $1
 
 sed_name $ROOT_DIR/README.md $1
+sed_name $ROOT_DIR/SKILL.md $1
 
 # 同步替换各目录 CLAUDE.md 中的项目名占位符
 for claude_md in $(find $ROOT_DIR -name "CLAUDE.md" -not -path "*/.git/*"); do
