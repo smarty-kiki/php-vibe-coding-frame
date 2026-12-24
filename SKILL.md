@@ -42,9 +42,9 @@ docker ps --filter name=^/php-vibe-coding-frame$ --format '{{.Names}} {{.Status}
 bash project/tool/start_development_server.sh
 ```
 
-脚本会执行 `sudo docker run --rm -ti --name php-vibe-coding-frame ... start`，是**前台附着**进程，启动后直接进入容器的 tmux `init` 会话（`claude`、`bash`、日志窗口、`cyc` 等窗口）：
+脚本会执行 `docker run --rm -ti --name php-vibe-coding-frame ... start`，是**前台附着**进程，启动后直接进入容器的 tmux `init` 会话（`claude`、`bash`、日志窗口、`cyc` 等窗口）：
 
-- 在 agent 的 Bash 工具里请用**后台运行**方式执行（脚本带 `-ti`，前台会阻塞）；如果报 `the input device is not a TTY` 或需要输入 sudo 密码，请让用户在自己的终端里执行该命令。
+- 在 agent 的 Bash 工具里请用**后台运行**方式执行（脚本带 `-ti`，前台会阻塞）；如果报 `the input device is not a TTY`，请让用户在自己的终端里执行该命令。
 - 脚本固定容器名为 `php-vibe-coding-frame`，重复启动会因重名报错——先按第 2 步确认是否已在运行。
 - 默认端口映射：80（nginx）、3306（MySQL）、12345（chrome_do_action）、12346（call-claude 服务端）。端口被占用（例如本机还跑着别的开发容器）时用环境变量覆盖，传 `0` 表示不映射该端口：
 
